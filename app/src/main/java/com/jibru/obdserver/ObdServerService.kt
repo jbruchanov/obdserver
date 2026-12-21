@@ -3,6 +3,7 @@ package com.jibru.obdserver
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
@@ -12,31 +13,40 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
-import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Binder
-import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelUuid
+import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
-import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.getSystemService
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
 
 data class ReceivedMessage(
@@ -44,12 +54,21 @@ data class ReceivedMessage(
     val message: ByteArray
 )
 
+enum class ServerState {
+    Stopped,
+
+    /** Start requested, waiting for the GATT service to be added and advertising to start (or for BT to come back on). */
+    Starting,
+    Running,
+}
+
 class ObdServerService : Service() {
 
     var responseDelay: Long = 0L
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val responseCommands = MutableSharedFlow<ReceivedMessage>(extraBufferCapacity = 32)
-    private var job: Job? = null
 
     override fun onBind(intent: Intent?): IBinder {
         return ObdServerBinder(this)
@@ -58,90 +77,123 @@ class ObdServerService : Service() {
     private val manager: BluetoothManager by lazy {
         applicationContext.getSystemService()!!
     }
-    private val advertiser: BluetoothLeAdvertiser
-        get() = manager.adapter.bluetoothLeAdvertiser
 
-    val notifyCharacteristics = BluetoothGattCharacteristic(
-        NTF_UUID,
-        BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-        BluetoothGattCharacteristic.PERMISSION_READ,
-    ).also { ch ->
-        ch.addDescriptor(BluetoothGattDescriptor(BT_NTF_UUID, BluetoothGattDescriptor.PERMISSION_WRITE or BluetoothGattDescriptor.PERMISSION_READ))
+    @Volatile
+    private var server: BluetoothGattServer? = null
+
+    /** Kept across BT off/on so the server is reopened when the adapter comes back. */
+    private var startRequested = false
+    private val cccdValues = ConcurrentHashMap<String, ByteArray>()
+    private val mtus = ConcurrentHashMap<String, Int>()
+
+    /** Completed by [GattServerCallback.onNotificationSent]; the stack allows only one outstanding notification. */
+    @Volatile
+    private var pendingNotification: CompletableDeferred<Int>? = null
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    // A GATT server doesn't survive a BT restart, it has to be reopened.
+                    if (server != null) {
+                        log("BT turning off, closing GATT server")
+                        closeServer()
+                    }
+                    if (startRequested) serverState.value = ServerState.Starting
+                }
+
+                BluetoothAdapter.STATE_ON -> if (startRequested && server == null) {
+                    log("BT on, reopening GATT server")
+                    openServer()
+                }
+            }
+        }
     }
 
-    private val service =
-        BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY).also {
-            it.addCharacteristic(
-                BluetoothGattCharacteristic(
-                    RW_UUID,
-                    BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-                    BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ,
-                ),
-            )
-            it.addCharacteristic(notifyCharacteristics)
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            log("Started advertising")
+            if (startRequested) serverState.value = ServerState.Running
         }
 
-    private lateinit var server: BluetoothGattServer
+        override fun onStartFailure(errorCode: Int) {
+            log("Failed to start advertising: $errorCode", Log.WARN)
+            stopServer()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        // If we are missing permission stop the service
-        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            PackageManager.PERMISSION_GRANTED
-        }
+        registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), RECEIVER_NOT_EXPORTED)
 
-        if (permission == PackageManager.PERMISSION_GRANTED) {
-            startInForeground()
-            initGattServer()
-        } else {
-            serverLogs.add("Missing connect permission")
-            stopSelf()
-        }
-
-        job = GlobalScope.launch {
+        scope.launch {
             responseCommands
                 .onEach { delay(responseDelay) }
-                .collect { (device, message) ->
-                    val responses = Defaults.getResponse(message)
-                    responses.forEachIndexed { index, bytes ->
-                        server.notifyCharacteristicChanged(
-                            device,
-                            notifyCharacteristics,
-                            false,
-                            bytes
-                        )
-                        if (responses.size - 1 > index) {
-                            delay(25L)
-                        }
-                    }
-
-                }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun initGattServer() {
-        kotlin.runCatching {
-            serverLogs.add("Opening GATT server...")
-            if (!this::server.isInitialized) {
-                server = manager.openGattServer(applicationContext, SampleServerCallback())
-                server.addService(service)
-            }
-        }.onFailure {
-            serverLogs.add("Disabled BT!")
+                .collect { (device, message) -> respond(device, message) }
         }
     }
 
     override fun onDestroy() {
-        job?.cancel()
+        startRequested = false
+        closeServer()
+        serverState.value = ServerState.Stopped
+        unregisterReceiver(bluetoothStateReceiver)
+        scope.cancel()
         super.onDestroy()
     }
 
-    @SuppressLint("MissingPermission")
-    fun startAdvertising() {
+    fun startServer() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            log("Missing connect permission", Log.WARN)
+            return
+        }
+        startRequested = true
+        serverState.value = ServerState.Starting
+        // Started (not only bound), so recreating the activity doesn't destroy the running server.
+        startService(Intent(this, ObdServerService::class.java))
+        startInForeground()
+        if (server == null) {
+            openServer()
+        }
+    }
 
+    fun stopServer() {
+        log("Stop advertising")
+        startRequested = false
+        closeServer()
+        serverState.value = ServerState.Stopped
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /** Advertising starts from [GattServerCallback.onServiceAdded], once the service is actually in the GATT database. */
+    @SuppressLint("MissingPermission")
+    private fun openServer() {
+        val server = runCatching { manager.openGattServer(applicationContext, GattServerCallback()) }.getOrNull()
+        if (server == null) {
+            log("Can't open GATT server, is BT enabled?", Log.WARN)
+            return
+        }
+        log("Opening GATT server...")
+        this.server = server
+        if (!server.addService(createGattService())) {
+            log("Failed to add GATT service", Log.WARN)
+            closeServer()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeServer() {
+        runCatching { manager.adapter.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) }
+        server?.let { runCatching { it.close() } }
+        server = null
+        cccdValues.clear()
+        mtus.clear()
+        pendingNotification?.complete(BluetoothGatt.GATT_FAILURE)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAdvertising() {
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
@@ -154,23 +206,76 @@ class ObdServerService : Service() {
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
+        val advertiser = manager.adapter.bluetoothLeAdvertiser
+        if (advertiser == null) {
+            log("Can't start advertising, is BT enabled?", Log.WARN)
+            return
+        }
         runCatching {
-            initGattServer()
-            advertiser.startAdvertising(settings, data, SampleAdvertiseCallback)
-            serverLogs.add("Start advertising")
-            isServerRunning.value = true
+            advertiser.startAdvertising(settings, data, advertiseCallback)
+            log("Start advertising")
         }.onFailure {
-            serverLogs.add("Can't start advertiging, is BT enabled ?")
-            serverLogs.add(it.message ?: "Null message")
+            log("Can't start advertising: ${it.message}", Log.WARN)
+            stopServer()
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun stopAdvertising() {
-        serverLogs.add("Stop advertising")
-        advertiser.stopAdvertising(SampleAdvertiseCallback)
-        isServerRunning.value = false
-        stopSelf()
+    private suspend fun respond(device: BluetoothDevice, message: ByteArray) {
+        val server = server ?: return
+        // Must be the instance owned by this server; it carries the attribute handles.
+        val characteristic = server.getService(SERVICE_UUID)?.getCharacteristic(NTF_UUID) ?: return
+        val chunkSize = ((mtus[device.address] ?: DEFAULT_MTU) - ATT_HEADER_SIZE).coerceAtMost(GATT_MAX_ATTR_LEN)
+        val responses = Defaults.getResponse(message)
+        responses.forEachIndexed { index, bytes ->
+            val chunks = (bytes.size + chunkSize - 1) / chunkSize
+            val part = if (responses.size > 1) " [${index + 1}/${responses.size}]" else ""
+            val split = if (chunks > 1) " ($chunks notifications)" else ""
+            log("TX ${device.address}$part: \"${bytes.escaped()}\"$split")
+            for (start in bytes.indices step chunkSize) {
+                val chunk = bytes.copyOfRange(start, minOf(start + chunkSize, bytes.size))
+                if (!notify(server, device, characteristic, chunk)) return
+            }
+            if (responses.size - 1 > index) {
+                delay(25L)
+            }
+        }
+    }
+
+    /** Sends one notification and waits for it to leave; returns false if the rest of the response should be dropped. */
+    @SuppressLint("MissingPermission")
+    private suspend fun notify(
+        server: BluetoothGattServer,
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ): Boolean {
+        // Created before sending: onNotificationSent can arrive before notifyCharacteristicChanged returns.
+        val sent = CompletableDeferred<Int>().also { pendingNotification = it }
+        val status = runCatching { server.notifyCharacteristicChanged(device, characteristic, false, value) }
+            .getOrElse { BluetoothStatusCodes.ERROR_UNKNOWN }
+        if (status != BluetoothStatusCodes.SUCCESS) {
+            log("Notify failed: $status", Log.WARN)
+            return false
+        }
+        val sentStatus = withTimeoutOrNull(NOTIFICATION_TIMEOUT_MS) { sent.await() }
+        return when (sentStatus) {
+            BluetoothGatt.GATT_SUCCESS -> true
+            null -> {
+                log("Notification not confirmed in ${NOTIFICATION_TIMEOUT_MS}ms", Log.WARN)
+                false
+            }
+
+            else -> {
+                log("Notification failed: $sentStatus", Log.WARN)
+                false
+            }
+        }
+    }
+
+    private fun log(message: String, priority: Int = Log.DEBUG) {
+        serverLogs.add(message)
+        Log.println(priority, TAG, message)
     }
 
     private fun startInForeground() {
@@ -181,15 +286,7 @@ class ObdServerService : Service() {
             .setContentTitle("GATT Server")
             .setContentText("Running...")
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                100,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(100, notification)
-        }
+        startForeground(100, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
     private fun createNotificationChannel() {
@@ -204,19 +301,54 @@ class ObdServerService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    inner class SampleServerCallback : BluetoothGattServerCallback() {
+    private fun sendReadResponse(device: BluetoothDevice, requestId: Int, offset: Int, value: ByteArray) {
+        val server = server ?: return
+        if (offset > value.size) {
+            server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+        } else {
+            server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value.copyOfRange(offset, value.size))
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun sendWriteResponse(device: BluetoothDevice, requestId: Int, responseNeeded: Boolean) {
+        if (responseNeeded) {
+            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    inner class GattServerCallback : BluetoothGattServerCallback() {
+
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            mainHandler.post {
+                if (server == null) return@post
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    startAdvertising()
+                } else {
+                    log("Failed to add GATT service: $status", Log.WARN)
+                    stopServer()
+                }
+            }
+        }
 
         override fun onConnectionStateChange(
             device: BluetoothDevice,
             status: Int,
             newState: Int,
         ) {
-            serverLogs.add(
-                "Connection state change: " +
-                        "${newState.toConnectionStateString()}.\n" +
-                        "> New device: ${device.name} ${device.address}"
-            )
-            // You should keep a list of connected device to manage them
+            log("${newState.toConnectionStateString()}: ${device.name} ${device.address} (status $status)")
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                Defaults.reset()
+            }
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                cccdValues.remove(device.address)
+                mtus.remove(device.address)
+            }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            pendingNotification?.complete(status)
         }
 
         override fun onCharacteristicWriteRequest(
@@ -228,26 +360,15 @@ class ObdServerService : Service() {
             offset: Int,
             value: ByteArray,
         ) {
-            serverLogs.add("Characteristic Write request: $requestId")
-            serverLogs.add(" Data: ${String(value)} (offset $offset)")
-            // Here you should apply the write of the characteristic and notify connected
-            // devices that it changed
-
             if (characteristic.uuid == RW_UUID) {
-                responseCommands.tryEmit(
-                    ReceivedMessage(device, value.copyOf())
-                )
+                log("RX ${device.address}: \"${value.escaped()}\"" + if (offset != 0) " (offset $offset)" else "")
+                if (!responseCommands.tryEmit(ReceivedMessage(device, value.copyOf()))) {
+                    log("Response queue full, dropped \"${value.escaped()}\"", Log.WARN)
+                }
+            } else {
+                log("Write to ${characteristic.uuid} ignored: \"${value.escaped()}\"")
             }
-            // If response is needed reply to the device that the write was successful
-            if (responseNeeded) {
-                server.sendResponse(
-                    device,
-                    requestId,
-                    BluetoothGatt.GATT_SUCCESS,
-                    0,
-                    null,
-                )
-            }
+            sendWriteResponse(device, requestId, responseNeeded)
         }
 
         override fun onDescriptorWriteRequest(
@@ -259,73 +380,37 @@ class ObdServerService : Service() {
             offset: Int,
             value: ByteArray
         ) {
-            serverLogs.add("Descriptor Write request: $requestId")
-            serverLogs.add(" Data: ${String(value)} (offset $offset)")
-            // Here you should apply the write of the characteristic and notify connected
-            // devices that it changed
+            log("Descriptor ${descriptor.uuid} write ${device.address}: ${value.contentToString()} (offset $offset)")
 
-            if (descriptor.uuid == RW_UUID) {
-                responseCommands.tryEmit(
-                    ReceivedMessage(device, value.copyOf())
-                )
+            if (descriptor.uuid == BT_NTF_UUID) {
+                cccdValues[device.address] = value.copyOf()
             }
-            // If response is needed reply to the device that the write was successful
-            if (responseNeeded) {
-                server.sendResponse(
-                    device,
-                    requestId,
-                    BluetoothGatt.GATT_SUCCESS,
-                    0,
-                    null,
-                )
-            }
+            sendWriteResponse(device, requestId, responseNeeded)
         }
 
         override fun onCharacteristicReadRequest(
-            device: BluetoothDevice?,
+            device: BluetoothDevice,
             requestId: Int,
             offset: Int,
-            characteristic: BluetoothGattCharacteristic?,
+            characteristic: BluetoothGattCharacteristic,
         ) {
-            super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
-            serverLogs.add("Characteristic Read request: $requestId (offset $offset)")
-            val data = serverLogs.last().toByteArray()
-            val response = data.copyOfRange(offset, data.size)
-            server.sendResponse(
-                device,
-                requestId,
-                BluetoothGatt.GATT_SUCCESS,
-                offset,
-                response,
-            )
+            log("Characteristic Read request: $requestId (offset $offset)")
+            sendReadResponse(device, requestId, offset, serverLogs.lastOrNull().orEmpty().toByteArray())
         }
 
         override fun onDescriptorReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor) {
-            super.onDescriptorReadRequest(device, requestId, offset, descriptor)
-            serverLogs.add("Descriptor Read request: $requestId (offset $offset)")
-            val data = serverLogs.last().toByteArray()
-            val response = data.copyOfRange(offset, data.size)
-            server.sendResponse(
-                device,
-                requestId,
-                BluetoothGatt.GATT_SUCCESS,
-                offset,
-                response,
-            )
+            log("Descriptor Read request: $requestId (offset $offset)")
+            val value = if (descriptor.uuid == BT_NTF_UUID) {
+                cccdValues[device.address] ?: BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+            } else {
+                ByteArray(0)
+            }
+            sendReadResponse(device, requestId, offset, value)
         }
 
-        override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
-            serverLogs.add("MTU change request: $mtu")
-        }
-    }
-
-    object SampleAdvertiseCallback : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-            serverLogs.add("Started advertising")
-        }
-
-        override fun onStartFailure(errorCode: Int) {
-            serverLogs.add("Failed to start advertising: $errorCode")
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            log("MTU change request: $mtu")
+            mtus[device.address] = mtu
         }
     }
 
@@ -344,13 +429,43 @@ class ObdServerService : Service() {
         // Important: this is just for simplicity, there are better ways to communicate between
         // a service and an activity/view
         val serverLogs = mutableStateListOf<String>()
-        val isServerRunning = MutableStateFlow(false)
+        val serverState = MutableStateFlow(ServerState.Stopped)
 
         private const val CHANNEL = "gatt_server_channel"
+        private const val TAG = "ObdServer"
+
+        private const val DEFAULT_MTU = 23
+        private const val ATT_HEADER_SIZE = 3
+        private const val GATT_MAX_ATTR_LEN = 512
+        private const val NOTIFICATION_TIMEOUT_MS = 2000L
+
+        /** A fresh instance per server: a service object carries the attribute handles of the server it was added to. */
+        private fun createGattService() =
+            BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY).also {
+                it.addCharacteristic(
+                    BluetoothGattCharacteristic(
+                        RW_UUID,
+                        BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                        BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ,
+                    ),
+                )
+                it.addCharacteristic(
+                    BluetoothGattCharacteristic(
+                        NTF_UUID,
+                        BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                        BluetoothGattCharacteristic.PERMISSION_READ,
+                    ).also { ch ->
+                        ch.addDescriptor(BluetoothGattDescriptor(BT_NTF_UUID, BluetoothGattDescriptor.PERMISSION_WRITE or BluetoothGattDescriptor.PERMISSION_READ))
+                    },
+                )
+            }
     }
 }
 
 class ObdServerBinder(val service: ObdServerService) : Binder()
+
+/** Makes the ELM327 control characters (\r, \n) visible in a single log line. */
+private fun ByteArray.escaped() = decodeToString().replace("\r", "\\r").replace("\n", "\\n")
 
 internal fun Int.toConnectionStateString() = when (this) {
     BluetoothProfile.STATE_CONNECTED -> "Connected"

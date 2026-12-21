@@ -104,10 +104,10 @@ class MainActivity : ComponentActivity(), ObdServerEventHandler {
 
     override fun onStartStopClicked() {
         val service = uiState.service ?: return
-        if (ObdServerService.isServerRunning.value) {
-            service.stopAdvertising()
+        if (ObdServerService.serverState.value == ServerState.Stopped) {
+            service.startServer()
         } else {
-            service.startAdvertising()
+            service.stopServer()
         }
     }
 
@@ -174,7 +174,7 @@ fun ObdServer(uiState: UiState, eventHandler: ObdServerEventHandler) {
 
 @Composable
 private fun ServerTab(uiState: UiState, eventHandler: ObdServerEventHandler) {
-    val running by ObdServerService.isServerRunning.collectAsState()
+    val state by ObdServerService.serverState.collectAsState()
     Column(modifier = Modifier.fillMaxSize()) {
         Text("Log:")
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -193,7 +193,13 @@ private fun ServerTab(uiState: UiState, eventHandler: ObdServerEventHandler) {
         }
         Row {
             Button(onClick = eventHandler::onStartStopClicked, enabled = uiState.hasPermissions) {
-                Text(if (running) "Stop" else "Start")
+                Text(
+                    when (state) {
+                        ServerState.Stopped -> "Start"
+                        ServerState.Starting -> "Stop (starting…)"
+                        ServerState.Running -> "Stop"
+                    }
+                )
             }
 
             Button(onClick = { ObdServerService.serverLogs.clear() }, enabled = uiState.hasPermissions) {
