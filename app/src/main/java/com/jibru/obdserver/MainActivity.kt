@@ -3,6 +3,8 @@
 package com.jibru.obdserver
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,8 +13,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeGesturesPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -55,7 +60,6 @@ import org.apache.commons.lang.StringUtils
 
 class UiState {
     var service by mutableStateOf<ObdServerService?>(null)
-    var hasPermissions by mutableStateOf(false)
     var selectedTab by mutableStateOf(0)
 
     var responseDelay by mutableStateOf(0L)
@@ -88,26 +92,46 @@ class MainActivity : ComponentActivity(), ObdServerEventHandler {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        uiState.hasPermissions = permissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         unbindService(connection)
     }
 
-    override fun onPermissionsClicked() {
-        requestPermissions(permissions.toTypedArray(), 123)
+    private val permissionsRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        if (results.values.all { it }) {
+            startServer()
+        } else {
+            Toast.makeText(this, "Bluetooth permissions are needed to start the server", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val enableBluetoothRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            // Not startServer(): the adapter may still be turning on, which would ask again; the service waits for it.
+            uiState.service?.startServer()
+        } else {
+            Toast.makeText(this, "Bluetooth is needed to start the server", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onStartStopClicked() {
-        val service = uiState.service ?: return
         if (ObdServerService.serverState.value == ServerState.Stopped) {
-            service.startServer()
+            startServer()
         } else {
-            service.stopServer()
+            uiState.service?.stopServer()
+        }
+    }
+
+    /** Asks for missing permissions, then for BT to be turned on; each granted answer comes back here. */
+    private fun startServer() {
+        val service = uiState.service ?: return
+        val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        when {
+            missing.isNotEmpty() -> permissionsRequest.launch(missing.toTypedArray())
+            getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled != true ->
+                enableBluetoothRequest.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+
+            else -> service.startServer()
         }
     }
 
@@ -130,7 +154,6 @@ class MainActivity : ComponentActivity(), ObdServerEventHandler {
 }
 
 interface ObdServerEventHandler {
-    fun onPermissionsClicked()
     fun onStartStopClicked()
     fun updateSettings()
 }
@@ -144,12 +167,6 @@ fun ObdServer(uiState: UiState, eventHandler: ObdServerEventHandler) {
     ) {
 
         val service = uiState.service
-        if (!uiState.hasPermissions) {
-            Button(onClick = eventHandler::onPermissionsClicked) {
-                Text("Permissions")
-            }
-        }
-
         if (service == null) {
             Text(text = "Waiting for service...")
         } else {
@@ -175,34 +192,33 @@ fun ObdServer(uiState: UiState, eventHandler: ObdServerEventHandler) {
 @Composable
 private fun ServerTab(uiState: UiState, eventHandler: ObdServerEventHandler) {
     val state by ObdServerService.serverState.collectAsState()
+    val logs by ObdServerService.serverLogs.collectAsState()
     Column(modifier = Modifier.fillMaxSize()) {
         Text("Log:")
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            items(ObdServerService.serverLogs.size) {
-                val item = ObdServerService.serverLogs.getOrNull(it)
-                if (item != null) {
-                    Text(
-                        text = item,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                    )
-                }
+            items(logs) { item ->
+                Text(
+                    text = item,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                )
             }
         }
         Row {
-            Button(onClick = eventHandler::onStartStopClicked, enabled = uiState.hasPermissions) {
+            Button(onClick = eventHandler::onStartStopClicked) {
                 Text(
                     when (state) {
                         ServerState.Stopped -> "Start"
                         ServerState.Starting -> "Stop (starting…)"
+                        ServerState.WaitingForBluetooth -> "Stop (Bluetooth off)"
                         ServerState.Running -> "Stop"
                     }
                 )
             }
 
-            Button(onClick = { ObdServerService.serverLogs.clear() }, enabled = uiState.hasPermissions) {
+            Button(onClick = { ObdServerService.serverLogs.value = emptyList() }) {
                 Text("Clear Log")
             }
         }
@@ -237,9 +253,13 @@ private fun Responses(uiState: UiState, eventHandler: ObdServerEventHandler) {
                     ) {
                         val label = if (items.size > 1) "$key#$index" else key
                         Text(label, modifier = Modifier.width(64.dp))
+                        var text by remember(key, index) { mutableStateOf(StringEscapeUtils.escapeJava(value)) }
                         TextField(
-                            value = StringEscapeUtils.escapeJava(value),
-                            onValueChange = { t -> Defaults.defaults[key]?.set(index, StringEscapeUtils.unescapeJava(t)) },
+                            value = text,
+                            onValueChange = { t ->
+                                text = t
+                                items[index] = StringEscapeUtils.unescapeJava(t)
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }

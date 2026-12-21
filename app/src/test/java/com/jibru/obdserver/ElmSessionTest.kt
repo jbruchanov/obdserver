@@ -3,17 +3,15 @@ package com.jibru.obdserver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 
-class DefaultsTest {
+class ElmSessionTest {
 
-    @Before
-    fun setUp() {
-        Defaults.reset()
-    }
+    private val session = ElmSession()
 
-    private fun respond(request: String) = Defaults.getResponse(request.encodeToByteArray()).map { it.decodeToString() }
+    private fun ElmSession.respond(request: String) = getResponse(request.encodeToByteArray()).map { it.decodeToString() }
+
+    private fun respond(request: String) = session.respond(request)
 
     @Test
     fun `spaces are added when echo is on`() {
@@ -49,9 +47,9 @@ class DefaultsTest {
     @Test
     fun `ATH1 turns headers on`() {
         respond("ATH0\r")
-        assertFalse(Defaults.headersOn)
+        assertFalse(session.headersOn)
         respond("ATH1\r")
-        assertTrue(Defaults.headersOn)
+        assertTrue(session.headersOn)
     }
 
     @Test
@@ -74,9 +72,18 @@ class DefaultsTest {
     }
 
     @Test
-    fun `reset restores echo`() {
+    fun `ATZ restores echo`() {
         respond("ATE0\r")
-        Defaults.reset()
-        assertTrue(Defaults.echoOn)
+        respond("ATZ\r")
+        assertTrue(session.echoOn)
+    }
+
+    @Test
+    fun `sessions keep their own settings`() {
+        val other = ElmSession()
+        respond("ATE0\r")
+        assertFalse(session.echoOn)
+        assertTrue(other.echoOn)
+        assertEquals(listOf("010C\r41 0C 00 00 \r\r>"), other.respond("010C\r"))
     }
 }
